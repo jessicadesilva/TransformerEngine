@@ -2210,7 +2210,7 @@ class TestGroupedGemmGluFallback:
     def frontend(self, monkeypatch):
         module = SimpleNamespace(
             __name__="cudnn",
-            __version__="1.32.0",
+            __version__="1.36.0",
             grouped_gemm_glu_wrapper_sm100=self._api(_glu_adapter._FORWARD_ARGS),
             grouped_gemm_dglu_wrapper_sm100=self._api(_glu_adapter._BACKWARD_ARGS),
             grouped_gemm_glu_jax_sm100=self._api(_glu_adapter._JAX_FORWARD_ARGS),
@@ -2231,10 +2231,10 @@ class TestGroupedGemmGluFallback:
     @pytest.mark.parametrize(
         "version,expected",
         [
-            ("1.31.0", False),
-            ("1.32.0.dev1", False),
-            ("1.32.0", True),
-            ("1.33.0", True),
+            ("1.35.1", False),
+            ("1.36.0.dev1", False),
+            ("1.36.0", True),
+            ("1.37.0", True),
             ("invalid", False),
             (None, False),
         ],

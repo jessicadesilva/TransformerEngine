@@ -111,7 +111,7 @@ _JAX_BACKWARD_ARGS = tuple(
 
 
 def grouped_gemm_glu_dependencies_available(*, act_func: str = "swiglu") -> tuple[bool, str]:
-    """Require Frontend >= 1.33.0 for SiTU or >= 1.32.0 for other GLU activations."""
+    """Require Frontend >= 1.36.0, the first with dynamic tile scheduling for JAX."""
     if act_func not in ("swiglu", "geglu", "situglu"):
         return False, f"Unsupported grouped GLU activation: {act_func}"
     try:
@@ -119,7 +119,7 @@ def grouped_gemm_glu_dependencies_available(*, act_func: str = "swiglu") -> tupl
         if not cutlass_jax.is_available():
             return False, "CuTeDSL JAX support is unavailable"
         cudnn = importlib.import_module("cudnn")
-        minimum_version = "1.33.0" if act_func == "situglu" else "1.32.0"
+        minimum_version = "1.36.0"
         if Version(cudnn.__version__) < Version(minimum_version):
             return (
                 False,
@@ -225,6 +225,7 @@ def _grouped_gemm_forward(
         sf_vec_size=32,
         act_func=act_func,
         generate_c=True,
+        use_dynamic_sched=True,
         **situ_kwargs,
     )
     return (
@@ -293,6 +294,7 @@ def grouped_gemm_dglu(
         dprob_tensor=None,
         sf_vec_size=32,
         act_func=act_func,
+        use_dynamic_sched=True,
         **situ_kwargs,
     )
     return (
