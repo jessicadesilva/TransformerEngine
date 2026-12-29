@@ -817,29 +817,30 @@ TensorWrapper WrapI64Pairs(void* base, size_t int32_count) {
 
 size_t EpOverlapPrepare(size_t hidden_dim, size_t ffn_dim, size_t num_local_experts,
                         size_t recv_capacity, bool with_weight_grad, bool mxfp8, int top_k,
-                        size_t dispatch_output_per_expert_alignment, int topk_idx_dtype) {
+                        size_t dispatch_output_per_expert_alignment, int topk_idx_dtype,
+                        int sm_count_cap) {
   NVTEEpLayerConfig layer_cfg{
       .struct_size = sizeof(NVTEEpLayerConfig),
       .top_k = top_k,
       .dispatch_output_per_expert_alignment = dispatch_output_per_expert_alignment,
       .topk_idx_dtype = static_cast<NVTEDType>(topk_idx_dtype)};
-  return nvte_ep_overlap_workspace_size(hidden_dim, ffn_dim, num_local_experts, recv_capacity,
-                                        with_weight_grad ? 1 : 0, mxfp8 ? 1 : 0, &layer_cfg,
-                                        nullptr);
+  return nvte_ep_overlap_workspace_size_for_sm_count(
+      hidden_dim, ffn_dim, num_local_experts, recv_capacity, with_weight_grad ? 1 : 0,
+      mxfp8 ? 1 : 0, &layer_cfg, nullptr, sm_count_cap);
 }
 
 void EpOverlapCompile(size_t hidden_dim, size_t ffn_dim, size_t num_local_experts,
                       size_t recv_capacity, bool with_weight_grad, bool fp32_weight_grad,
                       bool mxfp8, int top_k, size_t dispatch_output_per_expert_alignment,
-                      int topk_idx_dtype) {
+                      int topk_idx_dtype, int sm_count_cap) {
   NVTEEpLayerConfig layer_cfg{
       .struct_size = sizeof(NVTEEpLayerConfig),
       .top_k = top_k,
       .dispatch_output_per_expert_alignment = dispatch_output_per_expert_alignment,
       .topk_idx_dtype = static_cast<NVTEDType>(topk_idx_dtype)};
-  nvte_ep_overlap_compile(hidden_dim, ffn_dim, num_local_experts, recv_capacity,
-                          with_weight_grad ? 1 : 0, fp32_weight_grad ? 1 : 0, mxfp8 ? 1 : 0,
-                          &layer_cfg);
+  nvte_ep_overlap_compile_for_sm_count(hidden_dim, ffn_dim, num_local_experts, recv_capacity,
+                                       with_weight_grad ? 1 : 0, fp32_weight_grad ? 1 : 0,
+                                       mxfp8 ? 1 : 0, &layer_cfg, sm_count_cap);
 }
 
 namespace {

@@ -90,10 +90,15 @@ class KeyedCache {
     return map_.emplace(key, std::move(*value)).first->second;
   }
 
+  bool contains(const std::string &key) const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return map_.find(key) != map_.end();
+  }
+
  private:
   KeyedCache() = default;
 
-  std::shared_mutex mutex_;
+  mutable std::shared_mutex mutex_;
   std::unordered_map<std::string, Value> map_;
 };
 
@@ -106,14 +111,29 @@ std::string config_key(const char *prefix, const Args &args) {
 }
 
 template <typename Config>
+KeyedCache<tvm::ffi::Function> &kernel_cache() {
+  static auto &cache = KeyedCache<tvm::ffi::Function>::create();
+  return cache;
+}
+
+template <typename Config>
+bool is_kernel_cached(const Config &config) {
+  tvm_ffi_bridge::TVMFFICentral &central = tvm_ffi_bridge::TVMFFICentral::getInstance();
+  if (!central.get_cutedsl_backend_enabled()) {
+    return true;
+  }
+  return kernel_cache<Config>().contains(config.to_key());
+}
+
+template <typename Config>
 std::optional<tvm::ffi::Function> get_cached_kernel(const Config &config) {
   tvm_ffi_bridge::TVMFFICentral &central = tvm_ffi_bridge::TVMFFICentral::getInstance();
   if (!central.get_cutedsl_backend_enabled()) {
     return central.load_tvm_ffi_function(config);
   }
-  static auto &cache = KeyedCache<tvm::ffi::Function>::create();
   // A failed compile throws and a missing kernel is not cached; both are retried on the next call.
-  return cache.get(config.to_key(), [&] { return central.load_tvm_ffi_function(config); });
+  return kernel_cache<Config>().get(config.to_key(),
+                                    [&] { return central.load_tvm_ffi_function(config); });
 }
 
 // Calls the global function `name` with the configuration's arguments, prefixed by `prefix`.
@@ -210,6 +230,8 @@ struct EpDispatchGemmConfig {
     return retrieve_from_python(*this, fn_name);
   }
 
+  bool has_cached_kernel() const { return is_kernel_cached(*this); }
+
   std::optional<tvm::ffi::Function> get_kernel() const { return get_cached_kernel(*this); }
 
   std::optional<WorkspaceLayout> workspace_layout() const { return query_layout(*this); }
@@ -245,6 +267,8 @@ struct EpCombineGemmConfig {
   bool retrieve_func_from_python(const std::string &fn_name) const {
     return retrieve_from_python(*this, fn_name);
   }
+
+  bool has_cached_kernel() const { return is_kernel_cached(*this); }
 
   std::optional<tvm::ffi::Function> get_kernel() const { return get_cached_kernel(*this); }
 
@@ -286,6 +310,8 @@ struct EpWgradConfig {
   bool retrieve_func_from_python(const std::string &fn_name) const {
     return retrieve_from_python(*this, fn_name);
   }
+
+  bool has_cached_kernel() const { return is_kernel_cached(*this); }
 
   std::optional<tvm::ffi::Function> get_kernel() const { return get_cached_kernel(*this); }
 
