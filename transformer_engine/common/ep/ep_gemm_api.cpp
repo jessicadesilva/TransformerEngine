@@ -26,6 +26,7 @@
 
 #include "../cast/mxfp8/requantize_mxfp8_cutedsl.cuh"
 #include "../common.h"
+#include "../util/cuda_driver.h"
 #include "../util/cuda_runtime.h"
 #include "ep_backend.h"
 #include "ep_gemm_config.h"
@@ -110,11 +111,58 @@ struct EpGemmContext {
   size_t alignment() const { return layer_cfg.dispatch_output_per_expert_alignment; }
 };
 
+// Returns the SM count of the CUDA Green Context attached to `stream`, or 0 if `stream` is null,
+// not bound to a Green Context, or the CUDA driver lacks Green Context stream query (< 12.5).
+int query_stream_green_ctx_sms(cudaStream_t stream) {
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 12050
+  if (stream == nullptr) return 0;
+  // CUDA 12.5+ exposes cuStreamGetCtx_v2(CUstream, CUcontext*, CUgreenCtx*) under "cuStreamGetCtx"
+  // version 12050, and cuGreenCtxGetDevResource under version 12040.
+  using StreamGetCtxV2Fn = CUresult (*)(CUstream, CUcontext*, CUgreenCtx*);
+  using GreenCtxGetDevResFn = CUresult (*)(CUgreenCtx, CUdevResource*, CUdevResourceType);
+  static const auto fns = []() -> std::pair<StreamGetCtxV2Fn, GreenCtxGetDevResFn> {
+    try {
+      auto* f1 = reinterpret_cast<StreamGetCtxV2Fn>(
+          transformer_engine::cuda_driver::get_symbol("cuStreamGetCtx", 12050));
+      auto* f2 = reinterpret_cast<GreenCtxGetDevResFn>(
+          transformer_engine::cuda_driver::get_symbol("cuGreenCtxGetDevResource", 12040));
+      return {f1, f2};
+    } catch (const std::exception& e) {
+      // Clear any stale CUDA runtime error recorded by cudaGetDriverEntryPointByVersion.
+      (void)cudaGetLastError();
+      NVTE_WARN("Green Context SM auto-detection unavailable (cuStreamGetCtx@12050 / "
+                "cuGreenCtxGetDevResource@12040): ",
+                e.what());
+      return {nullptr, nullptr};
+    } catch (...) {
+      (void)cudaGetLastError();
+      NVTE_WARN("Green Context SM auto-detection unavailable (driver symbol lookup failed).");
+      return {nullptr, nullptr};
+    }
+  }();
+  if (fns.first == nullptr || fns.second == nullptr) return 0;
+  CUcontext ctx = nullptr;
+  CUgreenCtx gctx = nullptr;
+  NVTE_CHECK_CUDA_DRIVER(fns.first(reinterpret_cast<CUstream>(stream), &ctx, &gctx));
+  if (gctx == nullptr) return 0;
+  CUdevResource res{};
+  NVTE_CHECK_CUDA_DRIVER(fns.second(gctx, &res, CU_DEV_RESOURCE_TYPE_SM));
+  return static_cast<int>(res.sm.smCount);
+#else
+  (void)stream;
+  return 0;
+#endif
+}
+
 // comm_sms: the group's SM count of the NCCL EP call that the entry point overlaps; the GEMM runs
-// on the other SMs.
+// on the other SMs. When `stream` belongs to a CUDA Green Context (or `sm_count_cap > 0` during
+// precompile/workspace sizing), the effective SM budget is capped so persistent fused EP/GEMM grids
+// stay strictly within the partition without requiring manual reserved_sms.
 EpGemmContext make_context(const NVTEEpLayerConfig* layer_cfg,
                            const NVTEEpOverlapConfig* overlap_cfg,
-                           int NVTEEpGroupConfig::*comm_sms) {
+                           int NVTEEpGroupConfig::*comm_sms,
+                           cudaStream_t stream = nullptr,
+                           int sm_count_cap = 0) {
   const NVTEEpLayerConfig cfg = ep::normalize_layer_config(layer_cfg);
   const size_t alignment = cfg.dispatch_output_per_expert_alignment;
   NVTE_CHECK(alignment == kRowsPerTile, "dispatch_output_per_expert_alignment must be ",
@@ -127,14 +175,29 @@ EpGemmContext make_context(const NVTEEpLayerConfig* layer_cfg,
   NVTE_CHECK(backend.sm_count_env() == nullptr,
              "the overlapped ops split the SMs by the ep_bootstrap counts; unset ",
              backend.sm_count_env(), " before ep_bootstrap");
-  // ep_sm_count() caps the concurrent fused-EP SMs (device minus reserved_sms). combine_clusters
-  // also leaves the combine reduce (combine_reserve_sms()) room beside the GEMM.
-  const int ep_sm = backend.ep_sm_count();
+  // ep_sm_count() caps the concurrent fused-EP SMs (device minus reserved_sms); if `stream` runs
+  // in a CUDA Green Context (or an explicit `sm_count_cap` is provided), cap further to it.
+  int ep_sm = backend.ep_sm_count();
   const int comm_sms_count = group.*comm_sms;
   NVTE_CHECK(comm_sms_count > 0,
              "the overlapped ops need an explicit SM budget for the NCCL EP call they overlap; set "
              "it at ep_bootstrap");
-  const int combine_reserve = backend.combine_reserve_sms();
+  int combine_reserve = backend.combine_reserve_sms();
+  const int green_sms = query_stream_green_ctx_sms(stream);
+  int cap_sms = 0;
+  if (green_sms > 0) cap_sms = green_sms;
+  if (sm_count_cap > 0) cap_sms = (cap_sms > 0) ? std::min(cap_sms, sm_count_cap) : sm_count_cap;
+  if (cap_sms > 0 && cap_sms < ep_sm) {
+    ep_sm = cap_sms;
+    if (combine_reserve == 0) {
+      constexpr int kDefaultReserveShuffleSms = 32;
+      const int headroom = ep_sm - comm_sms_count - 1 - static_cast<int>(kClusterSize);
+      const int shuffle = group.shuffle_num_sms > 0
+                              ? group.shuffle_num_sms
+                              : std::min(kDefaultReserveShuffleSms, std::max(1, headroom));
+      combine_reserve = shuffle + 1;
+    }
+  }
   NVTE_CHECK(ep_sm - comm_sms_count >= static_cast<int>(kClusterSize), "fewer than ", kClusterSize,
              " SMs left beside the ", comm_sms_count, " communication SMs");
   // The dispatch writes one flag per alignment rows and the GEMM waits on it.
@@ -396,9 +459,21 @@ DLTensorWrapper wrap_row_ends(const GemmScratch& scratch) {
   return wrap_raw(scratch.expert_offsets + 1, kNVTEInt64, scratch.num_experts);
 }
 
-// Compiled GEMM and workspace layout of a configuration.
+// Compiled GEMM and workspace layout of a configuration. When `stream` is non-null, fail fast if
+// the exact configuration key is not yet in KeyedCache while `stream` is capturing a CUDA graph
+// (preventing mid-capture Python CuTeDSL JIT re-entry on any shape, recipe, or Green Context SM
+// mismatch).
 template <typename Config>
-tvm::ffi::Function get_gemm(const Config& config, ep::WorkspaceLayout* layout) {
+tvm::ffi::Function get_gemm(const Config& config, ep::WorkspaceLayout* layout,
+                            cudaStream_t stream = nullptr) {
+  if (stream != nullptr && !config.has_cached_kernel()) {
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    NVTE_CHECK_CUDA(cudaStreamIsCapturing(stream, &cap_status));
+    NVTE_CHECK(
+        cap_status == cudaStreamCaptureStatusNone, "EP overlap GEMM kernel (", config.to_key(),
+        ") is not cached during CUDA-graph capture; precompile ahead of capture with "
+        "ep_overlap_prepare(..., sm_count_cap=...) or warm up eagerly outside capture");
+  }
   auto kernel = config.get_kernel();
   NVTE_CHECK(kernel.has_value(), "the EP grouped GEMM is not available: ", kCutedslNeeds);
   const auto offsets = config.workspace_layout();
@@ -409,10 +484,11 @@ tvm::ffi::Function get_gemm(const Config& config, ep::WorkspaceLayout* layout) {
 
 // The dispatch GEMM on `clusters` more clusters than the first launch's, which share its workspace.
 tvm::ffi::Function get_tail_gemm(ep::EpDispatchGemmConfig config, int clusters,
-                                 const ep::WorkspaceLayout& layout, const char* name) {
+                                 const ep::WorkspaceLayout& layout, const char* name,
+                                 cudaStream_t stream = nullptr) {
   config.num_clusters = clusters;
   ep::WorkspaceLayout tail_layout;
-  const tvm::ffi::Function tail = get_gemm(config, &tail_layout);
+  const tvm::ffi::Function tail = get_gemm(config, &tail_layout, stream);
   NVTE_CHECK(tail_layout.total_bytes == layout.total_bytes &&
                  tail_layout.counter == layout.counter && tail_layout.signal == layout.signal &&
                  tail_layout.state == layout.state,
@@ -498,7 +574,7 @@ void launch_wgrad(const Wgrad& wgrad, const GemmScratch& scratch, int num_cluste
   ep::EpWgradConfig config = wgrad.config;
   config.num_clusters = num_clusters;
   ep::WorkspaceLayout layout;
-  const tvm::ffi::Function gemm = get_gemm(config, &layout);
+  const tvm::ffi::Function gemm = get_gemm(config, &layout, stream);
   NVTE_CHECK(
       layout.total_bytes <= wgrad.layout.total_bytes && layout.counter == wgrad.layout.counter,
       "the weight-gradient workspace layout depends on its cluster count");
@@ -607,16 +683,18 @@ size_t gemm_workspace_bytes(const Config& config) {
 extern "C" {
 
 // The max scratch over every op of the group, so one workspace fits any call.
-size_t nvte_ep_overlap_workspace_size(size_t hidden_dim, size_t ffn_dim, size_t num_local_experts,
-                                      size_t recv_capacity, int with_weight_grad, int mxfp8,
-                                      const NVTEEpLayerConfig* layer_cfg,
-                                      const NVTEEpOverlapConfig* overlap_cfg) {
-  NVTE_API_CALL(nvte_ep_overlap_workspace_size);
+size_t nvte_ep_overlap_workspace_size_for_sm_count(size_t hidden_dim, size_t ffn_dim,
+                                                   size_t num_local_experts, size_t recv_capacity,
+                                                   int with_weight_grad, int mxfp8,
+                                                   const NVTEEpLayerConfig* layer_cfg,
+                                                   const NVTEEpOverlapConfig* overlap_cfg,
+                                                   int sm_count_cap) {
+  NVTE_API_CALL(nvte_ep_overlap_workspace_size_for_sm_count);
   using namespace transformer_engine;
   const size_t ne = num_local_experts;
   // Eager GEMMs compile at the dropless ceiling, so the workspace is sized for it.
-  const EpGemmContext dispatch_fwd_ctx =
-      make_context(layer_cfg, overlap_cfg, &NVTEEpGroupConfig::dispatch_fwd_num_sms);
+  const EpGemmContext dispatch_fwd_ctx = make_context(
+      layer_cfg, overlap_cfg, &NVTEEpGroupConfig::dispatch_fwd_num_sms, nullptr, sm_count_cap);
   check_group_experts(dispatch_fwd_ctx, ne);
   const size_t rows = compile_rows(dispatch_fwd_ctx, recv_capacity, ne);
   const NVTEScalingMode mx = mxfp8 != 0 ? NVTE_MXFP8_1D_SCALING : NVTE_DELAYED_TENSOR_SCALING;
@@ -632,14 +710,14 @@ size_t nvte_ep_overlap_workspace_size(size_t hidden_dim, size_t ffn_dim, size_t 
            {ne, rows});
   // Forward combine: FC2.
   {
-    const EpGemmContext ctx =
-        make_context(layer_cfg, overlap_cfg, &NVTEEpGroupConfig::combine_fwd_num_sms);
+    const EpGemmContext ctx = make_context(
+        layer_cfg, overlap_cfg, &NVTEEpGroupConfig::combine_fwd_num_sms, nullptr, sm_count_cap);
     consider(combine_fwd_config(ctx, rows, ffn_dim, hidden_dim, ne, mx), {ne, rows});
   }
   // Backward combine: FC2 dgrad + SwiGLU backward, with the FC2 weight gradient [hidden, ffn].
   {
-    const EpGemmContext ctx =
-        make_context(layer_cfg, overlap_cfg, &NVTEEpGroupConfig::dispatch_bwd_num_sms);
+    const EpGemmContext ctx = make_context(
+        layer_cfg, overlap_cfg, &NVTEEpGroupConfig::dispatch_bwd_num_sms, nullptr, sm_count_cap);
     ScratchSpec spec{ne, rows};
     spec.wgrad_bytes =
         wg ? wgrad_workspace_bytes(ctx, rows, hidden_dim, ffn_dim, ne, mx, false) : 0;
@@ -650,8 +728,8 @@ size_t nvte_ep_overlap_workspace_size(size_t hidden_dim, size_t ffn_dim, size_t 
   }
   // Backward dispatch: FC1 dgrad, with the FC1 weight gradient [2 * ffn, hidden].
   {
-    const EpGemmContext ctx =
-        make_context(layer_cfg, overlap_cfg, &NVTEEpGroupConfig::combine_bwd_num_sms);
+    const EpGemmContext ctx = make_context(
+        layer_cfg, overlap_cfg, &NVTEEpGroupConfig::combine_bwd_num_sms, nullptr, sm_count_cap);
     ScratchSpec spec{ne, rows};
     spec.wgrad_bytes =
         wg ? wgrad_workspace_bytes(ctx, rows, 2 * ffn_dim, hidden_dim, ne, mx, true) : 0;
@@ -660,15 +738,25 @@ size_t nvte_ep_overlap_workspace_size(size_t hidden_dim, size_t ffn_dim, size_t 
   return need;
 }
 
+size_t nvte_ep_overlap_workspace_size(size_t hidden_dim, size_t ffn_dim, size_t num_local_experts,
+                                      size_t recv_capacity, int with_weight_grad, int mxfp8,
+                                      const NVTEEpLayerConfig* layer_cfg,
+                                      const NVTEEpOverlapConfig* overlap_cfg) {
+  return nvte_ep_overlap_workspace_size_for_sm_count(
+      hidden_dim, ffn_dim, num_local_experts, recv_capacity, with_weight_grad, mxfp8, layer_cfg,
+      overlap_cfg, /*sm_count_cap=*/0);
+}
+
 // Compiles (or finds cached) every GEMM, GEMM tail, weight-gradient launch and MXFP8 requant that
 // the four calls of a layer make, with the configurations those calls build for the operands a
 // framework passes (MXFP8: columnwise grad_expert_out and grad_gemm_out, the
 // columnwise act_out and the rowwise wgrad_input), so that a later call only looks up cached
 // kernels. Mirrors the entry points below; keep them in sync.
-void nvte_ep_overlap_compile(size_t hidden_dim, size_t ffn_dim, size_t num_local_experts,
-                             size_t recv_capacity, int with_weight_grad, int fp32_weight_grad,
-                             int mxfp8, const NVTEEpLayerConfig* layer_cfg) {
-  NVTE_API_CALL(nvte_ep_overlap_compile);
+void nvte_ep_overlap_compile_for_sm_count(size_t hidden_dim, size_t ffn_dim,
+                                          size_t num_local_experts, size_t recv_capacity,
+                                          int with_weight_grad, int fp32_weight_grad, int mxfp8,
+                                          const NVTEEpLayerConfig* layer_cfg, int sm_count_cap) {
+  NVTE_API_CALL(nvte_ep_overlap_compile_for_sm_count);
   using namespace transformer_engine;
   const size_t ne = num_local_experts;
   const bool is_mx = mxfp8 != 0;
@@ -702,8 +790,8 @@ void nvte_ep_overlap_compile(size_t hidden_dim, size_t ffn_dim, size_t num_local
   };
   // nvte_ep_dispatch_gemm_fwd: FC1 + SwiGLU beside the dispatch, and its tail.
   {
-    const EpGemmContext ctx =
-        make_context(layer_cfg, nullptr, &NVTEEpGroupConfig::dispatch_fwd_num_sms);
+    const EpGemmContext ctx = make_context(
+        layer_cfg, nullptr, &NVTEEpGroupConfig::dispatch_fwd_num_sms, nullptr, sm_count_cap);
     check_group_experts(ctx, ne);
     if (is_mx) check_mxfp8_dims(hidden_dim, ffn_dim);
     const size_t crows = compile_rows(ctx, recv_capacity, ne);
@@ -715,16 +803,16 @@ void nvte_ep_overlap_compile(size_t hidden_dim, size_t ffn_dim, size_t num_local
   }
   // nvte_ep_combine_gemm_fwd: FC2 beside the combine.
   {
-    const EpGemmContext ctx =
-        make_context(layer_cfg, nullptr, &NVTEEpGroupConfig::combine_fwd_num_sms);
+    const EpGemmContext ctx = make_context(
+        layer_cfg, nullptr, &NVTEEpGroupConfig::combine_fwd_num_sms, nullptr, sm_count_cap);
     const size_t crows = compile_rows(ctx, recv_capacity, ne);
     get_gemm(combine_fwd_config(ctx, crows, ffn_dim, hidden_dim, ne, mx), &layout);
   }
   // nvte_ep_combine_gemm_bwd: FC2 dgrad + dSwiGLU (MXFP8: writing the columnwise grad_gemm_out and
   // act_out), its tail, the requant of grad_expert_out and the FC2 weight gradient [hidden, ffn].
   {
-    const EpGemmContext ctx =
-        make_context(layer_cfg, nullptr, &NVTEEpGroupConfig::dispatch_bwd_num_sms);
+    const EpGemmContext ctx = make_context(
+        layer_cfg, nullptr, &NVTEEpGroupConfig::dispatch_bwd_num_sms, nullptr, sm_count_cap);
     const size_t crows = compile_rows(ctx, recv_capacity, ne);
     ep::EpDispatchGemmConfig config = fc2_dgrad_config(ctx, crows, hidden_dim, ffn_dim, ne, mx);
     config.d_col = is_mx;
@@ -738,8 +826,8 @@ void nvte_ep_overlap_compile(size_t hidden_dim, size_t ffn_dim, size_t num_local
   // nvte_ep_dispatch_gemm_bwd: FC1 dgrad, the MXFP8 requant of wgrad_input and the FC1 weight
   // gradient [2 * ffn, hidden] beside the backward combine.
   {
-    const EpGemmContext ctx =
-        make_context(layer_cfg, nullptr, &NVTEEpGroupConfig::combine_bwd_num_sms);
+    const EpGemmContext ctx = make_context(
+        layer_cfg, nullptr, &NVTEEpGroupConfig::combine_bwd_num_sms, nullptr, sm_count_cap);
     const size_t crows = compile_rows(ctx, recv_capacity, ne);
     get_gemm(fc1_dgrad_config(ctx, crows, 2 * ffn_dim, hidden_dim, ne, mx, wg), &layout);
     if (wg) {
@@ -747,6 +835,14 @@ void nvte_ep_overlap_compile(size_t hidden_dim, size_t ffn_dim, size_t num_local
       compile_wgrad(ctx, crows, 2 * ffn_dim, hidden_dim, true, ctx.num_clusters);
     }
   }
+}
+
+void nvte_ep_overlap_compile(size_t hidden_dim, size_t ffn_dim, size_t num_local_experts,
+                             size_t recv_capacity, int with_weight_grad, int fp32_weight_grad,
+                             int mxfp8, const NVTEEpLayerConfig* layer_cfg) {
+  nvte_ep_overlap_compile_for_sm_count(hidden_dim, ffn_dim, num_local_experts, recv_capacity,
+                                       with_weight_grad, fp32_weight_grad, mxfp8, layer_cfg,
+                                       /*sm_count_cap=*/0);
 }
 
 void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
@@ -762,9 +858,9 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
   using namespace transformer_engine;
   NVTE_CHECK(activation == NVTE_EP_ACTIVATION_SWIGLU,
              "nvte_ep_dispatch_gemm_fwd supports only the SwiGLU activation");
-  const EpGemmContext ctx =
-      make_context(layer_cfg, overlap_cfg, &NVTEEpGroupConfig::dispatch_fwd_num_sms);
   checkCuDriverContext(stream);
+  const EpGemmContext ctx =
+      make_context(layer_cfg, overlap_cfg, &NVTEEpGroupConfig::dispatch_fwd_num_sms, stream);
   const auto [ws_base, ws_bytes] = workspace_span(workspace);
   const Tensor& tokens_t = get_tensor(tokens, "tokens");
   const Tensor& recv_tokens_t = get_tensor(recv_tokens, "recv_tokens");
@@ -824,11 +920,11 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
       dispatch_fwd_config(ctx, crows, hidden, n, num_experts, scaling_mode);
   // No count exchange before the dispatch when the dispatch writes the GEMM's expert layout.
   const bool device_layout = config.device_layout;
-  std::vector<tvm::ffi::Function> gemms{get_gemm(config, &layout)};
+  std::vector<tvm::ffi::Function> gemms{get_gemm(config, &layout, stream)};
   // No tail with a reserve: it would take the reserved SMs while the dispatch runs.
   const int tail_clusters = ctx.group.reserved_sms > 0 ? 0 : ctx.all_clusters - ctx.num_clusters;
   if (tail_clusters > 0) {
-    gemms.push_back(get_tail_gemm(config, tail_clusters, layout, "the GEMM tail"));
+    gemms.push_back(get_tail_gemm(config, tail_clusters, layout, "the GEMM tail", stream));
   }
   ScratchSpec scratch_spec{num_experts, crows};
   scratch_spec.row_ones = false;
@@ -913,9 +1009,9 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
                               const NVTEEpOverlapConfig* overlap_cfg, cudaStream_t stream) {
   NVTE_API_CALL(nvte_ep_combine_gemm_fwd);
   using namespace transformer_engine;
-  const EpGemmContext ctx =
-      make_context(layer_cfg, overlap_cfg, &NVTEEpGroupConfig::combine_fwd_num_sms);
   checkCuDriverContext(stream);
+  const EpGemmContext ctx =
+      make_context(layer_cfg, overlap_cfg, &NVTEEpGroupConfig::combine_fwd_num_sms, stream);
   const auto [ws_base, ws_bytes] = workspace_span(workspace);
   const Tensor& gemm_in_t = get_tensor(gemm_in, "gemm_in");
   const Tensor& weight_t = get_tensor(weight, "weight");
@@ -961,7 +1057,7 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
   const ep::EpCombineGemmConfig config =
       combine_fwd_config(ctx, crows, k, n, num_experts, scaling_mode);
   const size_t n_chunk = config.n_chunk;
-  const tvm::ffi::Function gemm = get_gemm(config, &layout);
+  const tvm::ffi::Function gemm = get_gemm(config, &layout, stream);
   // Own workspace for the signal, scheduler and alpha words; the expert layout is the caller's
   // expert_token_offsets the dispatch wrote.
   ScratchSpec scratch_spec{num_experts, crows};
@@ -1010,9 +1106,9 @@ void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_resul
   using namespace transformer_engine;
   NVTE_CHECK(activation == NVTE_EP_ACTIVATION_SWIGLU,
              "nvte_ep_combine_gemm_bwd supports only the SwiGLU activation");
-  const EpGemmContext ctx =
-      make_context(layer_cfg, overlap_cfg, &NVTEEpGroupConfig::dispatch_bwd_num_sms);
   checkCuDriverContext(stream);
+  const EpGemmContext ctx =
+      make_context(layer_cfg, overlap_cfg, &NVTEEpGroupConfig::dispatch_bwd_num_sms, stream);
   const auto [ws_base, ws_bytes] = workspace_span(workspace);
   const Tensor& grad_result_t = get_tensor(grad_result, "grad_result");
   const Tensor& gemm_out_t = get_tensor(gemm_out, "gemm_out");
@@ -1086,7 +1182,7 @@ void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_resul
   // The GEMM writes each row's routing-weight gradient into one slot per output tile, which a
   // kernel after the weight gradient sums in a fixed order; or adds it atomically.
   const size_t dprob_slots = dprob_slot_count(config.deterministic, crows, ffn);
-  tvm::ffi::Function gemm = get_gemm(config, &layout);
+  tvm::ffi::Function gemm = get_gemm(config, &layout, stream);
   ScratchSpec scratch_spec{num_experts, crows};
   scratch_spec.row_ones = false;
   scratch_spec.wgrad_bytes = wgrad ? wgrad->layout.total_bytes : 0;
@@ -1151,7 +1247,7 @@ void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_resul
     };
     launch(gemm);
     if (tail_clusters > 0) {
-      launch(get_tail_gemm(config, tail_clusters, layout, "the dGLU tail"));
+      launch(get_tail_gemm(config, tail_clusters, layout, "the dGLU tail", stream));
     }
   } else {
     auto b = wrap_rowwise(weight_t, false);
@@ -1160,7 +1256,7 @@ void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_resul
     };
     launch(gemm);
     if (tail_clusters > 0) {
-      launch(get_tail_gemm(config, tail_clusters, layout, "the dGLU tail"));
+      launch(get_tail_gemm(config, tail_clusters, layout, "the dGLU tail", stream));
     }
   }
   // The columnwise grad_expert_out, on every SM once the GEMM and its tail complete: only then
@@ -1190,9 +1286,9 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
                                const NVTEEpOverlapConfig* overlap_cfg, cudaStream_t stream) {
   NVTE_API_CALL(nvte_ep_dispatch_gemm_bwd);
   using namespace transformer_engine;
-  const EpGemmContext ctx =
-      make_context(layer_cfg, overlap_cfg, &NVTEEpGroupConfig::combine_bwd_num_sms);
   checkCuDriverContext(stream);
+  const EpGemmContext ctx =
+      make_context(layer_cfg, overlap_cfg, &NVTEEpGroupConfig::combine_bwd_num_sms, stream);
   const auto [ws_base, ws_bytes] = workspace_span(workspace);
   const Tensor& grad_gemm_out_t = get_tensor(grad_gemm_out, "grad_gemm_out");
   const Tensor& grad_recv_topk_weights_t =
@@ -1245,7 +1341,7 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   ep::WorkspaceLayout layout;
   const ep::EpCombineGemmConfig config =
       fc1_dgrad_config(ctx, crows, k, hidden, num_experts, scaling_mode, wgrad.has_value());
-  const tvm::ffi::Function gemm = get_gemm(config, &layout);
+  const tvm::ffi::Function gemm = get_gemm(config, &layout, stream);
   ScratchSpec scratch_spec{num_experts, crows};
   scratch_spec.wgrad_bytes = wgrad ? wgrad->layout.total_bytes : 0;
   GemmScratch scratch =
@@ -1320,8 +1416,19 @@ size_t nvte_ep_overlap_workspace_size(size_t, size_t, size_t, size_t, int, int,
   ep_gemm_not_built();
 }
 
+size_t nvte_ep_overlap_workspace_size_for_sm_count(size_t, size_t, size_t, size_t, int, int,
+                                                   const NVTEEpLayerConfig*,
+                                                   const NVTEEpOverlapConfig*, int) {
+  ep_gemm_not_built();
+}
+
 void nvte_ep_overlap_compile(size_t, size_t, size_t, size_t, int, int, int,
                              const NVTEEpLayerConfig*) {
+  ep_gemm_not_built();
+}
+
+void nvte_ep_overlap_compile_for_sm_count(size_t, size_t, size_t, size_t, int, int, int,
+                                          const NVTEEpLayerConfig*, int) {
   ep_gemm_not_built();
 }
 

@@ -314,6 +314,15 @@ size_t nvte_ep_overlap_workspace_size(size_t hidden_dim, size_t ffn_dim, size_t 
                                       const NVTEEpLayerConfig* layer_cfg,
                                       const NVTEEpOverlapConfig* overlap_cfg);
 
+/*! \brief Like nvte_ep_overlap_workspace_size, capping the SM budget to sm_count_cap (> 0)
+ *         for callers running inside a CUDA Green Context partition. */
+size_t nvte_ep_overlap_workspace_size_for_sm_count(size_t hidden_dim, size_t ffn_dim,
+                                                   size_t num_local_experts, size_t recv_capacity,
+                                                   int with_weight_grad, int mxfp8,
+                                                   const NVTEEpLayerConfig* layer_cfg,
+                                                   const NVTEEpOverlapConfig* overlap_cfg,
+                                                   int sm_count_cap);
+
 /*! \brief Compile every GEMM launch the four calls of a layer make (BF16 or, with mxfp8, MXFP8),
  *         ahead of the calls.
  *
@@ -327,6 +336,14 @@ size_t nvte_ep_overlap_workspace_size(size_t hidden_dim, size_t ffn_dim, size_t 
 void nvte_ep_overlap_compile(size_t hidden_dim, size_t ffn_dim, size_t num_local_experts,
                              size_t recv_capacity, int with_weight_grad, int fp32_weight_grad,
                              int mxfp8, const NVTEEpLayerConfig* layer_cfg);
+
+/*! \brief Like nvte_ep_overlap_compile, precompiling for an explicit Green Context SM cap
+ *         (sm_count_cap > 0) so first execution on a Green Context stream hits the cache and
+ *         remains safe inside CUDA-graph / XLA command-buffer capture. */
+void nvte_ep_overlap_compile_for_sm_count(size_t hidden_dim, size_t ffn_dim,
+                                          size_t num_local_experts, size_t recv_capacity,
+                                          int with_weight_grad, int fp32_weight_grad, int mxfp8,
+                                          const NVTEEpLayerConfig* layer_cfg, int sm_count_cap);
 
 #ifdef __cplusplus
 }

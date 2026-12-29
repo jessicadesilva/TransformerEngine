@@ -39,6 +39,7 @@ stateful recipes follow the same update semantics as the other TE MLPs.
 ``aux_loss_coeff`` and ``expert_bias`` are also supported.
 """
 
+import inspect
 import math
 import os
 import warnings
@@ -2799,6 +2800,369 @@ def _moe(
 _moe.defvjp(_moe_fwd_rule, _moe_bwd_rule)
 
 
+_LAX_TOP_K = getattr(getattr(getattr(jax, "_src", None), "lax", None), "lax", None)
+_LAX_TOP_K = getattr(_LAX_TOP_K, "top_k", None)
+_LAX_TOP_K_SUPPORTS_IS_STABLE = (
+    _LAX_TOP_K is not None and "is_stable" in inspect.signature(_LAX_TOP_K).parameters
+)
+
+
+def _manual_route(
+    x: jnp.ndarray,
+    router: RouterComputationInfo,
+    num_experts: int,
+    dtype: jnp.dtype = jnp.float32,
+) -> Tuple[jnp.ndarray, jnp.ndarray, Optional[jnp.ndarray]]:
+    """Differentiable local router matching RouterComputationInfo / fused_topk_with_score_function."""
+    T = x.shape[0] * x.shape[1]
+    K = int(router.num_experts_per_tok)
+    logits = (
+        jnp.einsum("bsh,he->bse", x, router.gate_kernel.astype(x.dtype))
+        .reshape(T, num_experts)
+        .astype(jnp.float32)
+    )
+    sf = _validate_score_function(router.score_function)
+
+    # Use unstable top_k (NVIDIA RAFT select_k on GPU) for ~2x faster routing when supported.
+    def _select_k(arr, k):
+        if _LAX_TOP_K_SUPPORTS_IS_STABLE:
+            return _LAX_TOP_K(arr, k, is_stable=False)
+        return jax.lax.top_k(arr, k)
+
+    ng = -1 if router.num_groups is None else int(router.num_groups)
+    gk = -1 if router.group_topk is None else int(router.group_topk)
+
+    def _topk(arr):
+        if ng > 1 and gk > 0:
+            if num_experts % ng != 0:
+                raise ValueError(
+                    f"num_experts ({num_experts}) must be divisible by num_groups ({ng})."
+                )
+            if gk > ng:
+                raise ValueError(f"group_topk ({gk}) must be <= num_groups ({ng}).")
+            if K % gk != 0:
+                raise ValueError(
+                    f"num_experts_per_tok ({K}) must be divisible by group_topk ({gk})."
+                )
+            gsz = num_experts // ng
+            experts_per_group = K // gk
+            if experts_per_group > gsz:
+                raise ValueError(
+                    f"experts_per_group ({experts_per_group}) must be <= group_size ({gsz})."
+                )
+            g_arr = arr.reshape(T, ng, gsz)
+            top_g_v, _ = _select_k(g_arr, experts_per_group)
+            g_scores = jnp.sum(top_g_v, axis=-1)
+            _, g_idx = _select_k(g_scores, gk)
+            g_mask = jnp.zeros((T, ng), dtype=jnp.bool_).at[jnp.arange(T)[:, None], g_idx].set(True)
+            arr = jnp.where(jnp.repeat(g_mask, gsz, axis=-1), arr, jnp.float32(-jnp.inf))
+        return _select_k(arr, K)
+
+    if sf == ScoreFunction.SOFTMAX:
+        if router.expert_bias is not None:
+            raise ValueError(
+                "expert_bias is only supported with score_function='sigmoid' or 'sqrtsoftplus'."
+                f" Got score_function='{sf.name}'."
+            )
+        if router.use_pre_softmax:
+            scores = jax.nn.softmax(logits, axis=-1)
+            tw, idx = _topk(scores)
+        else:
+            top_logits, idx = _topk(logits)
+            tw = jax.nn.softmax(top_logits, axis=-1)
+    elif sf in (ScoreFunction.SIGMOID, ScoreFunction.SQRTSOFTPLUS):
+        if sf == ScoreFunction.SIGMOID:
+            scores = jax.nn.sigmoid(logits)
+        else:
+            # Clamp softplus away from exact 0.0 (for logits < -88.7) so sqrt VJP never produces NaN.
+            scores = jnp.sqrt(jnp.maximum(jax.nn.softplus(logits), jnp.finfo(jnp.float32).tiny))
+        if router.expert_bias is not None:
+            sel = scores + router.expert_bias.astype(jnp.float32)[None, :]
+            _, idx = _topk(sel)
+            tw = jnp.take_along_axis(scores, idx, axis=-1)
+        else:
+            tw, idx = _topk(scores)
+        if K > 1:
+            tw = tw / (jnp.sum(tw, axis=-1, keepdims=True) + jnp.float32(1e-20))
+    else:
+        raise ValueError(f"Unsupported score_function: {sf}")
+
+    if router.scaling_factor is not None and router.scaling_factor != 1.0:
+        tw = tw * jnp.float32(router.scaling_factor)
+
+    aux_loss = None
+    if router.aux_loss_coeff > 0.0:
+        # Matches nvte_fused_score_for_moe_aux_loss_forward: sigmoid/sqrtsoftplus always normalize
+        # aux_probs across all experts regardless of top-k.
+        if sf == ScoreFunction.SOFTMAX:
+            aux_probs = jax.nn.softmax(logits, axis=-1)
+        elif sf == ScoreFunction.SIGMOID:
+            aux_probs = jax.nn.sigmoid(logits)
+            aux_probs = aux_probs / (
+                jnp.sum(aux_probs, axis=-1, keepdims=True) + jnp.float32(1e-20)
+            )
+        else:
+            aux_probs = jnp.sqrt(
+                jnp.maximum(jax.nn.softplus(logits), jnp.finfo(jnp.float32).tiny)
+            )
+            aux_probs = aux_probs / (
+                jnp.sum(aux_probs, axis=-1, keepdims=True) + jnp.float32(1e-20)
+            )
+        f = jnp.bincount(idx.reshape(-1), length=num_experts).astype(jnp.float32) / float(T * K)
+        p = jnp.mean(aux_probs, axis=0)
+        aux_loss = (jnp.float32(router.aux_loss_coeff * num_experts) * jnp.sum(f * p)).astype(
+            dtype
+        )
+    return idx.astype(jnp.int32), tw.astype(jnp.float32), aux_loss
+
+
+def _ep_overlap_moe_manual(
+    x: jnp.ndarray,
+    router_info: Union[RouterComputationInfo, RoutingMapInfo],
+    wi: jnp.ndarray,
+    wo: jnp.ndarray,
+    *,
+    num_experts: int,
+    mxfp8: bool,
+    dtype: jnp.dtype,
+    recv_capacity_per_rank: int,
+    collect_expert_counts: bool,
+    native_layout: bool,
+    fc2_native_layout: bool,
+    dispatch_checkpoint_name: Optional[str],
+    wi_0_checkpoint_name: Optional[str],
+    wi_1_checkpoint_name: Optional[str],
+    prequantized_weights: Optional[Tuple[jnp.ndarray, ...]] = None,
+) -> Tuple[jnp.ndarray, Optional[jnp.ndarray], jnp.ndarray, jnp.ndarray]:
+    """Manual / empty-mesh (shard_map / jax.executor) two-stage TE EP-overlap MoE.
+
+    Runs Stage 1 (ep_dispatch_gemm_fwd) outside custom_vjp with checkpoint_name tags so
+    jax.checkpoint can selectively save or recompute dispatch+FC1 per layer (hybrid partial-save),
+    and Stage 2 (ep_combine_gemm_fwd/bwd + ep_dispatch_gemm_bwd) inside custom_vjp without
+    nesting a second shard_map.
+    """
+    B, S, H = x.shape
+    T = B * S
+    align = _CUDNN_JAX_ALIGN_SIZE
+    tokens = x.reshape(T, H)
+    if isinstance(router_info, RouterComputationInfo):
+        idx, tw, aux_loss = _manual_route(x, router_info, num_experts, dtype=dtype)
+        K = router_info.num_experts_per_tok
+    else:
+        K = router_info.routing_indices.shape[-1]
+        idx = router_info.routing_indices.reshape(T, K).astype(jnp.int32)
+        tw = router_info.routing_weights.reshape(T, K).astype(jnp.float32)
+        aux_loss = None
+
+    residual_names = tuple(
+        n for n in (dispatch_checkpoint_name, wi_0_checkpoint_name, wi_1_checkpoint_name) if n
+    )
+
+    def _tag(vals):
+        for name in residual_names:
+            vals = tuple(checkpoint_name(v, name) for v in vals)
+        return vals
+
+    w1 = _ep_overlap_fc1_weight(wi, native_layout)
+    w2 = wo if fc2_native_layout else wo.transpose(0, 2, 1)
+
+    if mxfp8:
+        MX = ScalingMode.MXFP8_1D_SCALING
+        if prequantized_weights is not None:
+            w1_q, w1_s, w1_c, w1_cs, w2_q, w2_s, w2_c, w2_cs = prequantized_weights
+        else:
+            q_kernel = QuantizerFactory.create(
+                scaling_mode=MX,
+                q_dtype=jnp.float8_e4m3fn,
+                q_layout=QuantizeLayout.ROWWISE_COLWISE,
+                n_groups=w1.shape[0],
+            )
+            c1 = tex.grouped_quantize(jax.lax.stop_gradient(w1), q_kernel, flatten_axis=-1)
+            c2 = tex.grouped_quantize(jax.lax.stop_gradient(w2), q_kernel, flatten_axis=-1)
+            w1_q, w1_s, w1_c, w1_cs = _ep_overlap_mxfp8_operands(c1, w1.shape)
+            w2_q, w2_s, w2_c, w2_cs = _ep_overlap_mxfp8_operands(c2, w2.shape)
+
+        tok_q, tok_s = _ep_overlap_mxfp8_rows(jax.lax.stop_gradient(tokens))
+        (
+            recv_tokens,
+            recv_scale,
+            recv_w,
+            gemm_out,
+            act_q,
+            act_s,
+            _cnt,
+            offsets,
+            total_recv,
+            handle_mem,
+        ) = tex_ep_overlap.ep_dispatch_gemm_fwd(
+            idx,
+            tok_q,
+            jax.lax.stop_gradient(tw),
+            jax.lax.stop_gradient(w1_q),
+            recv_capacity=recv_capacity_per_rank,
+            alignment=align,
+            tokens_scale_inv=tok_s,
+            w1_scale_inv=jax.lax.stop_gradient(w1_s),
+            scaling_mode=MX,
+        )
+        disp = jax.lax.stop_gradient(
+            _tag((handle_mem, recv_w, recv_tokens, recv_scale, gemm_out, offsets))
+        )
+        act_sg = jax.lax.stop_gradient((act_q, act_s))
+        w2f_sg = jax.lax.stop_gradient((w2_q, w2_s))
+        wbwd_sg = jax.lax.stop_gradient((w1_c, w1_cs, w2_c, w2_cs))
+
+        @jax.custom_vjp
+        def _combine_mxfp8(tok_, tw_, w1_, w2_, disp_, act_, w2f_, wbwd_):
+            del tok_, tw_, w1_, w2_, wbwd_
+            hm, rw, _rt, _rs, _go, offs = disp_
+            aq, as_ = act_
+            w2q, w2s = w2f_
+            return tex_ep_overlap.ep_combine_gemm_fwd(
+                hm,
+                aq,
+                rw,
+                offs,
+                w2q,
+                num_tokens=T,
+                top_k=K,
+                alignment=align,
+                act_out_scale_inv=as_,
+                w2_scale_inv=w2s,
+                scaling_mode=MX,
+            ).astype(x.dtype)
+
+        def _combine_mxfp8_fwd(tok_, tw_, w1_, w2_, disp_, act_, w2f_, wbwd_):
+            return _combine_mxfp8(tok_, tw_, w1_, w2_, disp_, act_, w2f_, wbwd_), (disp_, wbwd_)
+
+        def _combine_mxfp8_bwd(res, dy):
+            disp_, wbwd_ = res
+            hm, rw, rt, rs, go, offs = disp_
+            w1c, w1cs, w2c, w2cs = wbwd_
+            dy_q, dy_s = _ep_overlap_mxfp8_rows(dy)
+            ggo, ggo_s, ggo_c, ggo_cs, grad_recv_w, d_w2 = tex_ep_overlap.ep_combine_gemm_bwd(
+                hm,
+                dy_q,
+                go,
+                rw,
+                offs,
+                w2c,
+                top_k=K,
+                alignment=align,
+                dy_scale_inv=dy_s,
+                w2_scale_inv=w2cs,
+                weight_grad_dtype=jnp.bfloat16,
+                scaling_mode=MX,
+            )
+            d_tok, d_tw, d_w1 = tex_ep_overlap.ep_dispatch_gemm_bwd(
+                hm,
+                ggo,
+                grad_recv_w,
+                offs,
+                w1c,
+                rt,
+                num_tokens=T,
+                top_k=K,
+                alignment=align,
+                grad_gemm_out_scale_inv=ggo_s,
+                grad_gemm_out_col=ggo_c,
+                grad_gemm_out_col_scale_inv=ggo_cs,
+                w1_scale_inv=w1cs,
+                recv_scale_inv=rs,
+                weight_grad_dtype=jnp.bfloat16,
+                scaling_mode=MX,
+            )
+            return (
+                d_tok.astype(tokens.dtype),
+                d_tw.astype(tw.dtype),
+                d_w1.astype(w1.dtype),
+                d_w2.astype(w2.dtype),
+                None,
+                None,
+                None,
+                None,
+            )
+
+        _combine_mxfp8.defvjp(_combine_mxfp8_fwd, _combine_mxfp8_bwd)
+        out = _combine_mxfp8(tokens, tw, w1, w2, disp, act_sg, w2f_sg, wbwd_sg).reshape(B, S, H)
+    else:
+        (
+            recv_tokens,
+            _,
+            recv_w,
+            gemm_out,
+            act_out,
+            _,
+            _cnt,
+            offsets,
+            total_recv,
+            handle_mem,
+        ) = tex_ep_overlap.ep_dispatch_gemm_fwd(
+            idx,
+            jax.lax.stop_gradient(tokens),
+            jax.lax.stop_gradient(tw),
+            jax.lax.stop_gradient(w1),
+            recv_capacity=recv_capacity_per_rank,
+            alignment=align,
+        )
+        disp = jax.lax.stop_gradient(
+            _tag((handle_mem, recv_w, recv_tokens, act_out, gemm_out, offsets))
+        )
+
+        @jax.custom_vjp
+        def _combine_bf16(tok_, tw_, w1_, w2_, disp_):
+            del tok_, tw_, w1_
+            hm, rw, _rt, ao, _go, offs = disp_
+            return tex_ep_overlap.ep_combine_gemm_fwd(
+                hm, ao, rw, offs, w2_, num_tokens=T, top_k=K, alignment=align
+            ).astype(x.dtype)
+
+        def _combine_bf16_fwd(tok_, tw_, w1_, w2_, disp_):
+            return _combine_bf16(tok_, tw_, w1_, w2_, disp_), (disp_, w1_, w2_)
+
+        def _combine_bf16_bwd(res, dy):
+            disp_, w1_, w2_ = res
+            hm, rw, rt, ao, go, offs = disp_
+            ggo, _, _, _, grad_recv_w, d_w2 = tex_ep_overlap.ep_combine_gemm_bwd(
+                hm,
+                dy,
+                go,
+                rw,
+                offs,
+                w2_,
+                top_k=K,
+                alignment=align,
+                wgrad_input=ao,
+            )
+            d_tok, d_tw, d_w1 = tex_ep_overlap.ep_dispatch_gemm_bwd(
+                hm,
+                ggo,
+                grad_recv_w,
+                offs,
+                w1_,
+                rt,
+                num_tokens=T,
+                top_k=K,
+                alignment=align,
+            )
+            return (
+                d_tok.astype(tokens.dtype),
+                d_tw.astype(tw.dtype),
+                d_w1.astype(w1_.dtype),
+                d_w2.astype(w2_.dtype),
+                None,
+            )
+
+        _combine_bf16.defvjp(_combine_bf16_fwd, _combine_bf16_bwd)
+        out = _combine_bf16(tokens, tw, w1, w2, disp).reshape(B, S, H)
+
+    if collect_expert_counts:
+        expert_counts = jnp.bincount(idx.reshape(-1), length=num_experts).astype(jnp.int32)
+    else:
+        expert_counts = jnp.zeros((num_experts,), dtype=jnp.int32)
+    return out, aux_loss, total_recv.reshape(()).astype(jnp.int32), expert_counts
+
+
 def moe(
     x: jnp.ndarray,
     router_info: Union[RouterComputationInfo, RoutingMapInfo],
@@ -2833,6 +3197,7 @@ def moe(
     activation_params: Optional[dict] = None,
     enable_ep_overlap: bool = False,
     fc2_native_weight_layout: bool = False,
+    prequantized_weights: Optional[Tuple[jnp.ndarray, ...]] = None,
 ) -> Tuple[jnp.ndarray, Optional[jnp.ndarray], jnp.ndarray, jnp.ndarray]:
     """Run a full MoE block under a single fused custom_vjp on the TE EP path.
 
@@ -2951,6 +3316,14 @@ def moe(
         [E, F, H]. With ``enable_ep_overlap``, use it together with
         ``cudnn_native_weight_layout=True`` to avoid a per-step weight layout conversion.
         Defaults to ``False``.
+    prequantized_weights : Optional[Tuple[jnp.ndarray, ...]]
+        Optional 8-tuple ``(w1_q, w1_s, w1_c, w1_cs, w2_q, w2_s, w2_c, w2_cs)`` of pre-quantized
+        MXFP8 E4M3 rowwise (``*_q``, ``*_s``) and colwise (``*_c``, ``*_cs``) expert weights and
+        E8M0 block scales for FC1 (``w1``) and FC2 (``w2``) in the overlap GEMM layout
+        (matching ``_ep_overlap_mxfp8_operands``). Supported only in manual-mode TE EP-overlap
+        (``enable_ep_overlap=True`` inside an empty or all-manual abstract mesh, e.g.
+        ``jax.executor`` / ``shard_map``), allowing callers to quantize and FSDP-gather MXFP8
+        weights once per step across microbatches. Defaults to ``None``.
 
     Notes
     -----
@@ -2981,9 +3354,6 @@ def moe(
     act_params = _resolve_moe_activation_params(activation_type, activation_params)
     if activation_type == "situglu" and not use_cudnn_fusion:
         raise ValueError("SiTU requires use_cudnn_fusion=True")
-    mesh_resource, quant_before_fsdp_ag = _resolve_moe_mesh_resource(
-        mesh_resource, quant_before_fsdp_ag
-    )
     _warn_if_nondeterministic_remat(
         wi_0_checkpoint_name, wi_1_checkpoint_name, wo_checkpoint_name, dispatch_checkpoint_name
     )
@@ -2999,7 +3369,6 @@ def moe(
                 routing_indices=router_info.routing_indices[:, None],
                 routing_weights=router_info.routing_weights[:, None],
             )
-    ep_axis, data_parallelism_axes = _moe_mesh_axes(mesh_resource)
 
     if isinstance(router_info, RouterComputationInfo):
         router_info = router_info.replace(
@@ -3029,6 +3398,76 @@ def moe(
             "router_info must be a RouterComputationInfo or RoutingMapInfo, got "
             f"{type(router_info).__name__}."
         )
+
+    # Fast path for manual shard_map / jax.executor call_jax regions (empty physical mesh or
+    # all-manual abstract mesh): check _get_mesh() as well as get_abstract_mesh() so callers using
+    # `with mesh:` (which sets physical_mesh while leaving get_abstract_mesh() empty) stay on the
+    # standard sharded path.
+    _mesh = _get_mesh()
+    _am = jax.sharding.get_abstract_mesh()
+    _is_manual_or_empty = (
+        _mesh is None
+        or _mesh.empty
+        or (not _am.empty and _am.are_all_axes_manual)
+        or (bool(_am.manual_axes) and set(_mesh.axis_names).issubset(_am.manual_axes))
+    )
+    if enable_ep_overlap and _is_manual_or_empty:
+        errors = []
+        if recv_capacity_per_rank is None:
+            errors.append("requires an explicit recv_capacity_per_rank")
+        if x.dtype != jnp.bfloat16:
+            errors.append(f"needs BF16 activations, got {x.dtype}")
+        if wi.dtype != jnp.bfloat16:
+            errors.append(f"needs BF16 weights, got {wi.dtype}")
+        if any(b is not None for b in (wi_0_bias, wi_1_bias, wo_bias)):
+            errors.append("FFN biases are not supported")
+        if str(activation_type).lower() != "silu":
+            errors.append(f"needs activation_type='silu' (SwiGLU), got {activation_type!r}")
+        if prequantized_weights is not None:
+            if len(prequantized_weights) != 8:
+                errors.append(
+                    f"prequantized_weights must be an 8-tuple (w1/w2 row+col MXFP8), got len={len(prequantized_weights)}"
+                )
+            mxfp8 = True
+        else:
+            mxfp8, mxfp8_reasons = _ep_overlap_recipe(quantizer_sets, dispatch_quantizer)
+            errors.extend(mxfp8_reasons)
+        if errors:
+            raise ValueError(
+                "Manual-mode TE EP-overlap moe() unsupported configuration: " + "; ".join(errors)
+            )
+        cudnn_native = _resolve_cudnn_native_weight_layout(
+            wi, x.shape[-1], cudnn_native_weight_layout
+        )
+        out, aux, total_recv, expert_counts = _ep_overlap_moe_manual(
+            x,
+            router_info,
+            wi,
+            wo,
+            num_experts=num_experts,
+            mxfp8=mxfp8,
+            dtype=dtype,
+            recv_capacity_per_rank=int(recv_capacity_per_rank),
+            collect_expert_counts=collect_expert_counts,
+            native_layout=cudnn_native,
+            fc2_native_layout=fc2_native_weight_layout,
+            dispatch_checkpoint_name=dispatch_checkpoint_name,
+            wi_0_checkpoint_name=wi_0_checkpoint_name,
+            wi_1_checkpoint_name=wi_1_checkpoint_name,
+            prequantized_weights=prequantized_weights,
+        )
+        return out.reshape(original_shape), aux, total_recv, expert_counts
+
+    if prequantized_weights is not None:
+        raise ValueError(
+            "prequantized_weights is only supported in manual-mode TE EP-overlap moe() "
+            "(enable_ep_overlap=True inside an empty or all-manual abstract mesh)."
+        )
+
+    mesh_resource, quant_before_fsdp_ag = _resolve_moe_mesh_resource(
+        mesh_resource, quant_before_fsdp_ag
+    )
+    ep_axis, data_parallelism_axes = _moe_mesh_axes(mesh_resource)
 
     with global_shard_guard(mesh_resource):
         # Enforce ((outer_dp..., ep), None, None) on inbound activations. The

@@ -85,6 +85,7 @@ def ep_overlap_prepare(
     alignment,
     topk_idx_dtype=jnp.int32,
     mxfp8=False,
+    sm_count_cap=0,
 ):
     """Workspace bytes for every overlap call of a layer (``nvte_ep_overlap_prepare``).
 
@@ -93,7 +94,8 @@ def ep_overlap_prepare(
     allocate the group's handle scratch: the calls themselves would do that on first use,
     re-entering Python from an XLA execution thread or inside a CUDA-graph capture. Runs at trace
     time, once per layer configuration and EP group (``ep_finalize`` clears the cache), after
-    ep_bootstrap."""
+    ep_bootstrap. Pass ``sm_count_cap`` (> 0) when launching on a CUDA Green Context partition so
+    kernels are precompiled for that partition's SM count."""
     args = {
         "hidden_dim": int(hidden),
         "ffn_dim": int(ffn),
@@ -104,6 +106,8 @@ def ep_overlap_prepare(
         "dispatch_output_per_expert_alignment": int(alignment),
         "topk_idx_dtype": int(jax_dtype_to_te_dtype(jnp.dtype(topk_idx_dtype))),
     }
+    if int(sm_count_cap) > 0:
+        args["sm_count_cap"] = int(sm_count_cap)
     transformer_engine_jax.ep_overlap_compile(fp32_weight_grad=False, mxfp8=bool(mxfp8), **args)
     return int(
         transformer_engine_jax.ep_overlap_prepare(mxfp8=bool(mxfp8), **args)

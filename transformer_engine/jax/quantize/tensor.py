@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional, Tuple
 
 import jax.numpy as jnp
+from jax.sharding import PartitionSpec, get_abstract_mesh
 from jax.tree_util import register_pytree_node_class
 from jax.ad_checkpoint import checkpoint_name as jax_checkpoint_name
 
@@ -323,11 +324,57 @@ class ScaledTensor1x(AbstractBaseTensor1x, ScaledTensor):
         else:
             axis_names = logical_axis_names
 
-        data = with_sharding_constraint_by_logical_axes(self.data, axis_names)
-
         if self.scaling_mode.is_block_scaling:  # Both MXFP8 and NVFP4
-            scale_inv = with_sharding_constraint_by_logical_axes(self.scale_inv, axis_names)
+            # For block-scaled tensors, both data and scale_inv must stay aligned to whole scaling
+            # blocks (e.g. 32 elems for MXFP8). Filter physical mesh axes along any block-scaled
+            # dim to the prefix that evenly divides scale_inv.shape[i] (prevents IndivisibleError
+            # and non-block-aligned shard sizes like 56 under FSDP=16 x EP=8).
+            from .. import sharding as _te_sharding
+
+            if _te_sharding.is_mesh_available() and len(self.scale_inv.shape) == len(axis_names):
+                pspec = None
+                try:
+                    import flax
+
+                    if len(flax.linen.get_logical_axis_rules()) > 0:
+                        pspec = flax.linen.logical_to_mesh_axes(axis_names)
+                except ImportError:
+                    pass
+                if pspec is None:
+                    pspec = _te_sharding._generate_pspec(axis_names)
+                if pspec is not None and len(pspec) == len(self.scale_inv.shape):
+                    manual_axes = set(get_abstract_mesh().manual_axes)
+                    kept_spec = []
+                    for dim_sz, entry in zip(self.scale_inv.shape, pspec):
+                        if entry is None:
+                            kept_spec.append(None)
+                            continue
+                        axes = entry if isinstance(entry, tuple) else (entry,)
+                        # Exclude manual axes first: inside a partial shard_map, scale_inv.shape
+                        # is already local along manual axes, so only auto axes divide dim_sz.
+                        auto_axes = tuple(a for a in axes if a not in manual_axes)
+                        rem = int(dim_sz)
+                        kept = []
+                        for a in auto_axes:
+                            a_sz = _te_sharding.get_mesh_axis_size(a)
+                            if a_sz <= 1 or rem % a_sz == 0:
+                                kept.append(a)
+                                if a_sz > 1:
+                                    rem //= a_sz
+                        kept_spec.append(
+                            None if not kept else (kept[0] if len(kept) == 1 else tuple(kept))
+                        )
+                    safe_pspec = PartitionSpec(*kept_spec)
+                    data = _te_sharding.with_sharding_constraint(self.data, safe_pspec)
+                    scale_inv = _te_sharding.with_sharding_constraint(self.scale_inv, safe_pspec)
+                else:
+                    data = with_sharding_constraint_by_logical_axes(self.data, axis_names)
+                    scale_inv = with_sharding_constraint_by_logical_axes(self.scale_inv, axis_names)
+            else:
+                data = with_sharding_constraint_by_logical_axes(self.data, axis_names)
+                scale_inv = with_sharding_constraint_by_logical_axes(self.scale_inv, axis_names)
         else:
+            data = with_sharding_constraint_by_logical_axes(self.data, axis_names)
             scale_inv = self.scale_inv
 
         return ScaledTensor1x(

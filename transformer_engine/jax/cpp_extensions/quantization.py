@@ -32,8 +32,9 @@ from .misc import (
 from ..sharding import (
     _mesh_resource_snapshot,
     all_reduce_max_along_all_axes_except_PP,
-    all_reduce_sum_along_dp_fsdp,
     get_num_devices_in_mesh,
+    global_mesh_resource,
+    lax_paral_op,
 )
 from ..quantize import (
     ScaledTensor2x,
@@ -433,6 +434,52 @@ class BaseDBiasQuantizePrimitive(BasePrimitive):
         )
 
     @staticmethod
+    def _align_block_scale_spec(x_shape, x_spec, scaling_mode, q_layout, flatten_axis, mesh):
+        """Strip mesh axes on block-scaled dims that would split a scaling block (MXFP8/NVFP4)."""
+        mode = ScalingMode(scaling_mode)
+        if not mode.is_block_scaling or not x_shape:
+            return x_spec
+        ndim = len(x_shape)
+        f_ax = (flatten_axis + ndim) % ndim
+        block_size_0, block_size_1d = map(int, mode._get_impl()._block_dims)
+        if block_size_1d <= 1:
+            return x_spec
+        block_dims = {}
+        # Always align the last dim: BaseDBiasQuantizePrimitive.abstract / partition always size
+        # and shard rowwise_scale_inv with x_spec even when q_layout is COLWISE-only.
+        if x_shape[-1] % block_size_1d == 0:
+            sc_sz = x_shape[-1] // block_size_1d
+            if sc_sz != x_shape[-1]:
+                block_dims[ndim - 1] = sc_sz
+        # Align flatten_axis - 1 for colwise layouts AND 2D block scaling (e.g. NVFP4_2D_SCALING
+        # asserts data_shape[flatten_axis - 1] % block_size_0 == 0 even in ROWWISE-only mode).
+        if q_layout.has_colwise or block_size_0 > 1:
+            col_d = f_ax - 1
+            col_bs = block_size_1d if q_layout.has_colwise else block_size_0
+            if 0 <= col_d < ndim and x_shape[col_d] % col_bs == 0:
+                sc_sz = x_shape[col_d] // col_bs
+                if sc_sz != x_shape[col_d]:
+                    block_dims[col_d] = min(block_dims.get(col_d, sc_sz), sc_sz)
+        if not block_dims:
+            return x_spec
+        out = list(x_spec)
+        for d, sc_sz in block_dims.items():
+            entry = out[d]
+            if entry is None:
+                continue
+            axes = entry if isinstance(entry, tuple) else (entry,)
+            rem = int(sc_sz)
+            kept = []
+            for a in axes:
+                a_sz = int(mesh.shape.get(a, 1)) if a is not None else 1
+                if a_sz <= 1 or rem % a_sz == 0:
+                    kept.append(a)
+                    if a_sz > 1:
+                        rem //= a_sz
+            out[d] = None if not kept else (kept[0] if len(kept) == 1 else tuple(kept))
+        return tuple(out)
+
+    @staticmethod
     def infer_sharding_from_operands(
         out_dtype,
         scaling_mode,
@@ -458,7 +505,9 @@ class BaseDBiasQuantizePrimitive(BasePrimitive):
             use_rht,
         )  # Unused.
 
-        x_spec = get_padded_spec(arg_infos[0])
+        x_spec = BaseDBiasQuantizePrimitive._align_block_scale_spec(
+            arg_infos[0].shape, get_padded_spec(arg_infos[0]), scaling_mode, q_layout, flatten_axis, mesh
+        )
         amax_spec = get_padded_spec(arg_infos[2])
         out_sharding = NamedSharding(
             mesh,
@@ -539,7 +588,9 @@ class BaseDBiasQuantizePrimitive(BasePrimitive):
     ):
         del result_infos, is_outer  # Unused.
 
-        x_spec = get_padded_spec(arg_infos[0])
+        x_spec = BaseDBiasQuantizePrimitive._align_block_scale_spec(
+            arg_infos[0].shape, get_padded_spec(arg_infos[0]), scaling_mode, q_layout, flatten_axis, mesh
+        )
         amax_spec = get_padded_spec(arg_infos[2])
         sr_rng_state_spec = get_padded_spec(arg_infos[3])
         out_sharding = NamedSharding(
@@ -596,6 +647,11 @@ class BaseDBiasQuantizePrimitive(BasePrimitive):
         )
 
         arg_shardings = list(arg_i.sharding for arg_i in arg_infos)
+        arg_shardings[0] = NamedSharding(
+            mesh,
+            PartitionSpec(*x_spec),
+            desc="BaseDBiasQuantizePrimitive.x_sharding",
+        )
         if len(sr_rng_state_spec) > 1:
             # sr_rng_state shape [n_devices, state_per_device]
             sr_rng_state_spec = (*tuple(x for x in x_spec if x is not None), None)
@@ -613,6 +669,14 @@ class BaseDBiasQuantizePrimitive(BasePrimitive):
             amax_sharding,
             dbias_sharding,
         )
+
+        # Only reduce dbias over dp/fsdp axes that actually shard the reduced leading dims of x_spec
+        # (if _align_block_scale_spec replicated an axis, reducing over it would over-count dbias).
+        f_ax = (flatten_axis + len(x_spec)) % len(x_spec) if x_spec else 0
+        leading_x_axes = set()
+        for sp in x_spec[:f_ax]:
+            if sp is not None:
+                leading_x_axes.update(sp if isinstance(sp, tuple) else (sp,))
 
         def sharded_impl(x, scale, amax, sr_rng_state, post_rht_amax, rht_matrix):
             if sr_rng_state.size > 4:
@@ -652,9 +716,23 @@ class BaseDBiasQuantizePrimitive(BasePrimitive):
                 global_updated_amax = local_amax
 
             if is_dbias:
-                global_dbias = all_reduce_sum_along_dp_fsdp(
-                    local_dbias, mesh, mesh_resource=mesh_resource
-                )
+                res = global_mesh_resource() if mesh_resource is None else mesh_resource
+                global_dbias = local_dbias
+                seen_axes = set()
+                for attr in (res.dp_resource, res.fsdp_resource):
+                    if attr is None:
+                        continue
+                    axes = attr if isinstance(attr, tuple) else (attr,)
+                    kept_axes = tuple(
+                        a for a in axes if a in leading_x_axes and not (a in seen_axes or seen_axes.add(a))
+                    )
+                    if kept_axes:
+                        global_dbias = lax_paral_op(
+                            global_dbias,
+                            jax.lax.psum,
+                            kept_axes[0] if len(kept_axes) == 1 else kept_axes,
+                            mesh,
+                        )
             else:
                 global_dbias = local_dbias
 
@@ -692,7 +770,6 @@ class BaseDBiasQuantizePrimitive(BasePrimitive):
             is_outer,
             stochastic_rounding,
             use_rht,
-            mesh,
             result_types,
         )
 
@@ -703,6 +780,7 @@ class BaseDBiasQuantizePrimitive(BasePrimitive):
             flatten_axis=flatten_axis,
             q_layout=q_layout,
             broadcast_2d_scale_shape_to_1d=True,
+            mesh=mesh,
         )
 
         input_spec = scale_rules.input_spec
@@ -729,6 +807,7 @@ class BaseDBiasQuantizePrimitive(BasePrimitive):
                 amax,
                 dbias,
             ),
+            need_replication_factors=scale_rules.need_replication_factors,
             **scale_rules.factor_sizes,
         )
 
