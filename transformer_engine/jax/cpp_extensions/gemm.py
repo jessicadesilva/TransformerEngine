@@ -17,7 +17,7 @@ import jax
 import jax.numpy as jnp
 from jax import dtypes
 from jax.sharding import NamedSharding, PartitionSpec
-from jax.experimental.custom_partitioning import SdyShardingRule
+from jax.experimental.custom_partitioning import CompoundFactor, SdyShardingRule
 
 from transformer_engine_jax import (
     get_num_compute_streams,
@@ -52,6 +52,7 @@ from ..quantize import (
 )
 from .misc import get_padded_spec, is_all_reduce_in_float32, get_min_device_compute_capability
 from ..sharding import (
+    get_mesh_axis_size,
     global_mesh_resource,
     _mesh_resource_snapshot,
     tpsp_axis_size,
@@ -889,8 +890,41 @@ class GemmPrimitive(BasePrimitive):
         collective_op,
         scaling_mode,
         mesh_resource=None,
+        mesh=None,
     ):
         lhs_specs, _, rhs_specs, *_ = map(get_padded_spec, arg_infos)
+
+        # Drop any mesh axes that do not evenly divide the block-scale tensor dimensions
+        # (e.g. a 32x-smaller MXFP8 scale dim under FSDP=16 x EP=8). Filter operand specs BEFORE
+        # deriving reduce_spec / out_specs / bias_specs so contractions and outputs stay consistent.
+        def _keep_divisible(scale_shape, specs, fallback_to_none=False):
+            if len(scale_shape) != len(specs):
+                return (None,) * len(scale_shape) if fallback_to_none else specs
+            out = []
+            for dim_sz, sp in zip(scale_shape, specs):
+                if sp is None:
+                    out.append(None)
+                    continue
+                axes = sp if isinstance(sp, tuple) else (sp,)
+                rem = int(dim_sz)
+                kept = []
+                for ax in axes:
+                    ax_sz = get_mesh_axis_size(ax, mesh)
+                    if ax_sz <= 1 or rem % ax_sz == 0:
+                        kept.append(ax)
+                        if ax_sz > 1:
+                            rem //= ax_sz
+                if not kept:
+                    out.append(None)
+                elif len(kept) == 1:
+                    out.append(kept[0])
+                else:
+                    out.append(tuple(kept))
+            return tuple(out)
+
+        if scaling_mode.is_1d_block_scaling():
+            lhs_specs = _keep_divisible(arg_infos[1].shape, lhs_specs, fallback_to_none=False)
+            rhs_specs = _keep_divisible(arg_infos[3].shape, rhs_specs, fallback_to_none=False)
 
         gsr = global_mesh_resource() if mesh_resource is None else mesh_resource
 
@@ -1104,6 +1138,13 @@ class GemmPrimitive(BasePrimitive):
             else:
                 lhs_scale_specs = lhs_specs
 
+            lhs_scale_specs = _keep_divisible(
+                arg_infos[1].shape, lhs_scale_specs, fallback_to_none=True
+            )
+            rhs_scale_specs = _keep_divisible(
+                arg_infos[3].shape, rhs_scale_specs, fallback_to_none=True
+            )
+
         if not collective_op.is_none:
             if sequence_dim < 0:
                 raise ValueError(f"Invalid sequence_dim. Got sequence_dim={sequence_dim}")
@@ -1143,6 +1184,7 @@ class GemmPrimitive(BasePrimitive):
             collective_op,
             scaling_mode,
             mesh_resource,
+            mesh=mesh,
         )
         out_sharding = NamedSharding(mesh, PartitionSpec(*out_specs))
 
@@ -1176,6 +1218,7 @@ class GemmPrimitive(BasePrimitive):
             collective_op,
             scaling_mode,
             mesh_resource,
+            mesh=mesh,
         )
 
         # Block scale inverses match their operands, but tensor scale inverses are unsharded.
@@ -1255,7 +1298,7 @@ class GemmPrimitive(BasePrimitive):
         result_types,
     ):
         del out_dtype
-        del mesh, result_types, transpose_batch_sequence, sequence_dim, is_outer, mesh_resource
+        del result_types, transpose_batch_sequence, sequence_dim, is_outer, mesh_resource
 
         if not collective_op.is_none:
             warnings.warn(
@@ -1286,7 +1329,7 @@ class GemmPrimitive(BasePrimitive):
                 specs.append(prefix + dim_name)
             return specs
 
-        lhs, _, rhs, *_ = operand_types
+        lhs, lhs_scale, rhs, rhs_scale, *_ = operand_types
         operand_ndims = (len(lhs.shape), len(rhs.shape))
         lhs_cdims, rhs_cdims = map(sanitize_dims, operand_ndims, contracting_dims)
         lhs_specs, rhs_specs = map(
@@ -1295,11 +1338,72 @@ class GemmPrimitive(BasePrimitive):
             operand_ndims,
             (lhs_cdims, rhs_cdims),
         )
+        factor_sizes = {}
+        need_rep = []
+        mesh_sizes = (
+            [int(s) for s in mesh.shape.values() if int(s) > 1]
+            if (mesh is not None and not mesh.empty)
+            else []
+        )
+        def _has_subaxis_risk(sc_sz: int) -> bool:
+            """Order-independent check for whether any mesh-axis subset can split a sub-axis on sc_sz."""
+            if not mesh_sizes or sc_sz <= 1:
+                return False
+            seen = {(sc_sz, 0)}
+            stack = [(sc_sz, 0)]
+            n_ax = len(mesh_sizes)
+            while stack:
+                rem, mask = stack.pop()
+                for idx in range(n_ax):
+                    if mask & (1 << idx):
+                        continue
+                    ax_sz = mesh_sizes[idx]
+                    g = math.gcd(rem, ax_sz)
+                    if 1 < g < ax_sz:
+                        return True
+                    if g == ax_sz:
+                        nxt = (rem // ax_sz, mask | (1 << idx))
+                        if nxt not in seen:
+                            seen.add(nxt)
+                            stack.append(nxt)
+            return False
+
         lhs_scale_specs = ("…1",)
         rhs_scale_specs = ("…2",)
         if scaling_mode.is_1d_block_scaling():
-            lhs_scale_specs = lhs_specs
-            rhs_scale_specs = rhs_specs
+            lhs_specs = list(lhs_specs)
+            rhs_specs = list(rhs_specs)
+            lhs_scale_specs = list(lhs_specs) if len(lhs_scale.shape) == len(lhs.shape) else ["…1"]
+            rhs_scale_specs = list(rhs_specs) if len(rhs_scale.shape) == len(rhs.shape) else ["…2"]
+            # Relate block-quantized data dims to their smaller scale dims via CompoundFactor, and
+            # guard against Shardy sub-axis splitting (which JAX custom_partitioning cannot parse).
+            for side, data_t, scale_t, data_sp, scale_sp in (
+                ("lhs", lhs, lhs_scale, lhs_specs, lhs_scale_specs),
+                ("rhs", rhs, rhs_scale, rhs_specs, rhs_scale_specs),
+            ):
+                if len(scale_t.shape) != len(data_t.shape):
+                    continue
+                for i, (ds, ss) in enumerate(zip(data_t.shape, scale_t.shape)):
+                    if ds != ss:
+                        if ss > 1 and ds % ss == 0:
+                            base = data_sp[i]
+                            bs_var = f"{prefix}{side}_bs_{i}"
+                            factor_sizes[bs_var] = ds // ss
+                            need_rep.append(bs_var)
+                            s_var = f"{base}_s"
+                            if _has_subaxis_risk(ss):
+                                need_rep.append(s_var)
+                            data_sp[i] = CompoundFactor(s_var, bs_var)
+                            scale_sp[i] = s_var
+                        else:
+                            # Single scaling block (ss == 1): keep data dim replicated so Shardy
+                            # cannot split a single scaling block across devices.
+                            need_rep.append(data_sp[i])
+                            scale_sp[i] = f"{prefix}{side}_scale_unsharded_{i}"
+            lhs_specs = tuple(lhs_specs)
+            rhs_specs = tuple(rhs_specs)
+            lhs_scale_specs = tuple(lhs_scale_specs)
+            rhs_scale_specs = tuple(rhs_scale_specs)
 
         lhs_non_cspec = tuple(lhs_specs[i] for i in range(operand_ndims[0]) if i not in lhs_cdims)
         rhs_non_cspec = tuple(rhs_specs[i] for i in range(operand_ndims[1]) if i not in rhs_cdims)
@@ -1308,6 +1412,14 @@ class GemmPrimitive(BasePrimitive):
         bias_spec = rhs_non_cspec if math.prod(bias_aval.shape) > 0 else ("…4",)
         alpha_spec = ("_5",)
         beta_spec = ("_6",)
+
+        _order = {}
+        for mp in (lhs_specs, lhs_scale_specs, rhs_specs, rhs_scale_specs, bias_spec, alpha_spec, beta_spec):
+            for entry in mp:
+                for fac in (entry if isinstance(entry, CompoundFactor) else (entry,)):
+                    if fac not in _order:
+                        _order[fac] = len(_order)
+        need_rep_sorted = tuple(sorted(dict.fromkeys(need_rep), key=lambda f: _order.get(f, 999999)))
 
         return SdyShardingRule(
             operand_mappings=(
@@ -1320,6 +1432,8 @@ class GemmPrimitive(BasePrimitive):
                 beta_spec,
             ),
             result_mappings=(out_spec,),
+            need_replication_factors=need_rep_sorted,
+            **factor_sizes,
         )
 
 

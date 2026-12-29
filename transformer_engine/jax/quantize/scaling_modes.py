@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Tuple, Dict
 from functools import reduce, lru_cache
+import math
 import operator
 import numpy as np
 
@@ -86,6 +87,7 @@ class QuantizeShardyRules:
     colwise_out_spec: Tuple[str]
     colwise_scale_spec: Tuple[str]
     factor_sizes: Dict[str, int]
+    need_replication_factors: Tuple[str, ...] = ()
 
 
 class ScalingModeMetadataImpl(ABC):
@@ -690,6 +692,7 @@ class BlockScalingModeMetadataImpl(ScalingModeMetadataImpl):
         q_layout,
         broadcast_2d_scale_shape_to_1d,
         is_colwise_transposed,
+        mesh=None,
     ) -> QuantizeShardyRules:
         """Sharding rules for the input and (row, col)wise scale tensors.
 
@@ -722,27 +725,90 @@ class BlockScalingModeMetadataImpl(ScalingModeMetadataImpl):
 
         block_size_1d = self._block_dims[1]
 
-        # We have to use two different factors in the two CompoundFactors because of Shardy
-        # verifier requirements, even though they are the same.
-        # No CompoundFactor is needed if the dim has the same size as the blocksize
+        # Prevent Shardy from synthesizing sub-axes (e.g. expert:(1)2 on scale dim 224 under
+        # fsdp=16 x expert=8 -> HLO [32,1,4]) which JAX custom_partitioning cannot convert to a
+        # whole-axis PartitionSpec: when a block-scaled dim's scale size has a partial GCD with
+        # any mesh axis under any subset of mesh axes, decouple the dim across input/outputs and
+        # mark the decoupled scale factors (and blocksize factors) in need_replication_factors.
         blocksizes = {}
+        need_rep = []
+        mesh_sizes = (
+            [int(s) for s in mesh.shape.values() if int(s) > 1]
+            if (mesh is not None and not mesh.empty)
+            else []
+        )
+        # Per-dim decoupled factor names: dim_idx -> dim_name
+        decoupled = {}
+
+        def _has_subaxis_risk(sc_sz: int) -> bool:
+            """Order-independent check for whether any mesh-axis subset can split a sub-axis on sc_sz."""
+            if not mesh_sizes or sc_sz <= 1:
+                return False
+            seen = {(sc_sz, 0)}
+            stack = [(sc_sz, 0)]
+            n_ax = len(mesh_sizes)
+            while stack:
+                rem, mask = stack.pop()
+                for idx in range(n_ax):
+                    if mask & (1 << idx):
+                        continue
+                    ax_sz = mesh_sizes[idx]
+                    g = math.gcd(rem, ax_sz)
+                    if 1 < g < ax_sz:
+                        return True
+                    if g == ax_sz:
+                        nxt = (rem // ax_sz, mask | (1 << idx))
+                        if nxt not in seen:
+                            seen.add(nxt)
+                            stack.append(nxt)
+            return False
+
+        def _check_decouple(dim_idx, dim_name, dim_sz, bs_name):
+            sc_sz = dim_sz // block_size_1d
+            if _has_subaxis_risk(sc_sz):
+                decoupled[dim_idx] = dim_name
+                return f"{dim_name}_in_tail", None
+            s_var = dim_name + "_compound"
+            blocksizes[bs_name] = block_size_1d
+            need_rep.append(bs_name)
+            return CompoundFactor(s_var, bs_name), s_var
+
         rowwise_var = f"{unique_var}_None"
         colwise_var = f"{unique_var}_None"
-        if is_rowwise and not input_shape[-1] == block_size_1d:
-            rowwise_var = input_spec[-1] + "_compound"
-            input_spec[-1] = CompoundFactor(rowwise_var, "blocksize_x")
-            blocksizes["blocksize_x"] = block_size_1d
-        if is_colwise and not input_shape[flatten_axis - 1] == block_size_1d:
-            colwise_var = input_spec[flatten_axis - 1] + "_compound"
-            input_spec[flatten_axis - 1] = CompoundFactor(colwise_var, "blocksize_y")
-            blocksizes["blocksize_y"] = block_size_1d
+        if is_rowwise:
+            if input_shape[-1] == block_size_1d:
+                need_rep.append(input_spec[-1])
+            else:
+                input_spec[-1], rowwise_var = _check_decouple(
+                    input_rank - 1, input_spec[-1], input_shape[-1], "blocksize_x"
+                )
+        if is_colwise:
+            if input_shape[flatten_axis - 1] == block_size_1d:
+                need_rep.append(input_spec[flatten_axis - 1])
+            else:
+                input_spec[flatten_axis - 1], colwise_var = _check_decouple(
+                    flatten_axis - 1,
+                    input_spec[flatten_axis - 1],
+                    input_shape[flatten_axis - 1],
+                    "blocksize_y",
+                )
+
+        def _make_out_spec(tag, scale_dim=None):
+            sp = list(input_spec)
+            for d_idx, d_name in decoupled.items():
+                t_name = f"{d_name}_{tag}_tail"
+                sp[d_idx] = t_name
+                if d_idx == scale_dim:
+                    need_rep.append(t_name)
+            return sp
 
         # The rowwise and colwise scale tensors should be sharded the same way as the input.
         # However, we need to adjust the dimensions where the block scaling factor applies.
         if is_rowwise:
-            rowwise_out = input_spec.copy()
-            rowwise_scale = input_spec.copy()
-            rowwise_scale[-1] = rowwise_var
+            rowwise_out = _make_out_spec("ro")
+            rowwise_scale = _make_out_spec("rs", scale_dim=input_rank - 1)
+            if (input_rank - 1) not in decoupled:
+                rowwise_scale[-1] = rowwise_var
         else:
             rowwise_out = [
                 BATCHING + f"{unique_var}_rowwise_output",
@@ -752,9 +818,10 @@ class BlockScalingModeMetadataImpl(ScalingModeMetadataImpl):
             ]
 
         if is_colwise:
-            colwise_out = input_spec.copy()
-            colwise_scale = input_spec.copy()
-            colwise_scale[flatten_axis - 1] = colwise_var
+            colwise_out = _make_out_spec("co")
+            colwise_scale = _make_out_spec("cs", scale_dim=flatten_axis - 1)
+            if (flatten_axis - 1) not in decoupled:
+                colwise_scale[flatten_axis - 1] = colwise_var
             if is_colwise_transposed:
                 from ..cpp_extensions.misc import multidim_transpose
 
@@ -768,6 +835,19 @@ class BlockScalingModeMetadataImpl(ScalingModeMetadataImpl):
                 BATCHING + f"{unique_var}_colwise_scale_inv",
             ]
 
+        # Sort need_replication_factors in first-appearance order across SdyShardingRule's
+        # (operand_mappings, result_mappings) so sdy_sharding_rule_to_mlir emits ascending
+        # factor indices (matching quantization.py:797-804 operand/result order).
+        _order = {}
+        for mp in (input_spec, rowwise_out, colwise_out, rowwise_scale, colwise_scale):
+            for entry in mp:
+                for fac in (entry if isinstance(entry, CompoundFactor) else (entry,)):
+                    if fac not in _order:
+                        _order[fac] = len(_order)
+        need_rep_sorted = tuple(
+            sorted(dict.fromkeys(need_rep), key=lambda f: _order.get(f, 999999))
+        )
+
         return QuantizeShardyRules(
             tuple(input_spec),
             tuple(rowwise_out),
@@ -775,6 +855,7 @@ class BlockScalingModeMetadataImpl(ScalingModeMetadataImpl):
             tuple(colwise_out),
             tuple(colwise_scale),
             blocksizes,
+            need_replication_factors=need_rep_sorted,
         )
 
 
@@ -913,6 +994,7 @@ class ScalingMode(Enum):
         flatten_axis,
         q_layout,
         broadcast_2d_scale_shape_to_1d=False,
+        mesh=None,
     ) -> Tuple[Tuple[str]]:
         """Sharding rules for the input and (row, col)wise scale tensors.
 
@@ -926,7 +1008,18 @@ class ScalingMode(Enum):
         Returns:
             The Shardy rules for the scaling mode
         """
-        return self._get_impl().get_shardy_sharding_rules(
+        impl = self._get_impl()
+        if isinstance(impl, BlockScalingModeMetadataImpl):
+            return impl.get_shardy_sharding_rules(
+                input_shape,
+                unique_var,
+                flatten_axis,
+                q_layout,
+                broadcast_2d_scale_shape_to_1d,
+                self.is_colwise_transposed,
+                mesh=mesh,
+            )
+        return impl.get_shardy_sharding_rules(
             input_shape,
             unique_var,
             flatten_axis,
