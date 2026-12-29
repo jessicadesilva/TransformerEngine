@@ -405,7 +405,16 @@ def global_mesh_resource() -> MeshResource:
         " context. If you are not using multiple GPUs, you can use an empty MeshResource by"
         " wrapping your program in 'with global_shard_guard(MeshResource()):'"
     )
-    _validate_mesh_resource_configuration(_GLOBAL_MESH_RESOURCE)
+    # Inside an all-manual shard_map (non-empty abstract mesh with every axis Manual), tensors are
+    # already per-device local so return an empty MeshResource. When no physical mesh is active
+    # (e.g. unit tests under global_shard_guard without a Mesh), skip physical-mesh validation
+    # while preserving _GLOBAL_MESH_RESOURCE.
+    _mesh = _get_mesh()
+    _am = get_abstract_mesh()
+    if not _am.empty and _am.are_all_axes_manual:
+        return MeshResource()
+    if _mesh is not None and not _mesh.empty:
+        _validate_mesh_resource_configuration(_GLOBAL_MESH_RESOURCE)
     return _GLOBAL_MESH_RESOURCE
 
 
